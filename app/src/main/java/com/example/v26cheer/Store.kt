@@ -122,20 +122,21 @@ object Store {
  * 사용자가 직접 지정한 7개 박스(타자 이름 / PLAY BALL / 스코어보드 / 이닝 / 해설 / 결과 배너 위·가운데)를 저장해 두고,
  * 거기서 노란 막대·팀 이름·이닝 숫자·초말 삼각형 영역을 계산합니다.
  * 저장된 설정이 없으면 기본값을 씁니다. (스코어보드·이닝·결과 배너는 1080x2340 폰 스크린샷에서 측정,
- * 타자 이름·PLAY BALL·해설은 다른 스크린샷을 화면 너비 기준으로 환산한 추정값이라 직접 맞춰 주는 게 좋아요)
+ * 타자 이름·PLAY BALL·해설은 1080x2340 폰 스크린샷(골든글러브 카드 화면)에서 측정)
  */
 object Regions {
     // 기본 박스
-    val D_BATTER = floatArrayOf(0.75f, 0.862f, 0.17f, 0.0244f)     // PLAY BALL 단계의 타자 카드 이름
-    val D_PB = floatArrayOf(0.463f, 0.906f, 0.42f, 0.0423f)        // PLAY BALL 버튼
+    val D_BATTER = floatArrayOf(0.6944f, 0.8282f, 0.2759f, 0.0419f) // 타자 카드 아래쪽 띠 전체 ('N번 타자' + 이름)
+    val D_PB = floatArrayOf(0.448f, 0.894f, 0.4926f, 0.0496f)      // PLAY BALL 버튼
     val D_SCORE = floatArrayOf(0.05f, 0.0432f, 0.1583f, 0.0662f)   // 노란 막대 ~ 팀 이름, 두 줄 전체
     val D_INNING = floatArrayOf(0.0185f, 0.0684f, 0.0259f, 0.0299f) // 이닝 숫자 + ▲▼
-    val D_COMMENT = floatArrayOf(0.07f, 0.9718f, 0.89f, 0.0205f)   // 하단 해설 바
+    val D_COMMENT = floatArrayOf(0.07f, 0.9684f, 0.89f, 0.0231f)   // 하단 해설 바
     val D_RTOP = floatArrayOf(0.0074f, 0.0427f, 0.6796f, 0.0662f)  // 결과 배너(위쪽, 예: STRIKE OUT)
     val D_RMID = floatArrayOf(0.30f, 0.282f, 0.40f, 0.0598f)       // 결과 배너(가운데, 예: OUT)
 
     // 계산된 영역 (서비스가 사용)
     @Volatile var BATTER: FloatArray = D_BATTER
+    @Volatile var NAME_LINE: FloatArray = D_BATTER   // 카드 띠의 아래쪽(이름 줄)
     @Volatile var PLAYBALL: FloatArray = D_PB
     @Volatile var YEL_TOP: FloatArray = floatArrayOf()
     @Volatile var YEL_BOT: FloatArray = floatArrayOf()
@@ -155,6 +156,7 @@ object Regions {
         comment: FloatArray, rtop: FloatArray, rmid: FloatArray, pbBase: Float?
     ) {
         BATTER = batter
+        NAME_LINE = floatArrayOf(batter[0], batter[1] + batter[3] * 0.45f, batter[2], batter[3] * 0.55f)
         PLAYBALL = pb
         val hh = score[3] / 2f
         YEL_TOP = floatArrayOf(score[0], score[1], score[2] * 0.25f, hh)

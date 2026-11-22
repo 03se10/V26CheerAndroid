@@ -879,7 +879,7 @@ class MainActivity : ComponentActivity() {
         for (i in 0 until 7) ev.rects[i] = boxToRect(init[i])
 
         val hints = arrayOf(
-            "타자 카드에서 선수 이름 글자만 감싸세요. (PLAY BALL 화면에서, 예: 허인서'26)",
+            "타자 카드의 아래쪽 띠 전체('N번 타자' 글자와 이름이 있는 부분)를 감싸세요. 카드 종류가 달라도 이름이 이 안에 들어오면 돼요. (PLAY BALL 화면에서)",
             "보라색 PLAY BALL 버튼 전체를 감싸세요. (PLAY BALL 화면에서)",
             "왼쪽 노란 막대가 보이는 쪽부터 두 팀 이름까지, 두 줄 전체를 감싸세요.",
             "이닝 숫자와 그 아래 ▲▼ 표시를 감싸세요.",
