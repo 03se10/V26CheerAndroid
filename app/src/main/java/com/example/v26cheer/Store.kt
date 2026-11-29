@@ -119,7 +119,7 @@ object Store {
 
 /**
  * 화면 영역 (좌, 위, 너비, 높이) — 화면 대비 비율.
- * 사용자가 직접 지정한 7개 박스(타자 이름 / PLAY BALL / 스코어보드 / 이닝 / 해설 / 결과 배너 위·가운데)를 저장해 두고,
+ * 사용자가 직접 지정한 8개 박스(타자 이름 / PLAY BALL / 스코어보드 / 이닝 / 해설 / 결과 배너 위·가운데 / 아웃 카운트)를 저장해 두고,
  * 거기서 노란 막대·팀 이름·이닝 숫자·초말 삼각형 영역을 계산합니다.
  * 저장된 설정이 없으면 기본값을 씁니다. (스코어보드·이닝·결과 배너는 1080x2340 폰 스크린샷에서 측정,
  * 타자 이름·PLAY BALL·해설은 1080x2340 폰 스크린샷(골든글러브 카드 화면)에서 측정)
@@ -133,6 +133,7 @@ object Regions {
     val D_COMMENT = floatArrayOf(0.07f, 0.9684f, 0.89f, 0.0231f)   // 하단 해설 바
     val D_RTOP = floatArrayOf(0.0074f, 0.0427f, 0.6796f, 0.0662f)  // 결과 배너(위쪽, 예: STRIKE OUT)
     val D_RMID = floatArrayOf(0.30f, 0.282f, 0.40f, 0.0598f)       // 결과 배너(가운데, 예: OUT)
+    val D_OUTS = floatArrayOf(0.5667f, 0.0821f, 0.0333f, 0.0218f)  // 스코어보드 아웃 카운트 숫자(예: 2 OUTS의 2)
 
     // 계산된 영역 (서비스가 사용)
     @Volatile var BATTER: FloatArray = D_BATTER
@@ -147,13 +148,14 @@ object Regions {
     @Volatile var COMMENT: FloatArray = D_COMMENT
     @Volatile var RESULT_TOP: FloatArray = D_RTOP
     @Volatile var RESULT_MID: FloatArray = D_RMID
+    @Volatile var OUTS: FloatArray = D_OUTS
     @Volatile var pbThreshold = 0.35f
 
-    init { apply(D_BATTER, D_PB, D_SCORE, D_INNING, D_COMMENT, D_RTOP, D_RMID, null) }
+    init { apply(D_BATTER, D_PB, D_SCORE, D_INNING, D_COMMENT, D_RTOP, D_RMID, D_OUTS, null) }
 
     fun apply(
         batter: FloatArray, pb: FloatArray, score: FloatArray, inning: FloatArray,
-        comment: FloatArray, rtop: FloatArray, rmid: FloatArray, pbBase: Float?
+        comment: FloatArray, rtop: FloatArray, rmid: FloatArray, outs: FloatArray, pbBase: Float?
     ) {
         BATTER = batter
         NAME_LINE = floatArrayOf(batter[0], batter[1] + batter[3] * 0.45f, batter[2], batter[3] * 0.55f)
@@ -168,6 +170,7 @@ object Regions {
         COMMENT = comment
         RESULT_TOP = rtop
         RESULT_MID = rmid
+        OUTS = outs
         pbThreshold = if (pbBase == null) 0.35f else (pbBase * 0.5f).coerceIn(0.08f, 0.35f)
     }
 
@@ -179,7 +182,7 @@ object Regions {
         return FloatArray(4) { a.getDouble(it).toFloat() }
     }
 
-    private fun applyDefaults() = apply(D_BATTER, D_PB, D_SCORE, D_INNING, D_COMMENT, D_RTOP, D_RMID, null)
+    private fun applyDefaults() = apply(D_BATTER, D_PB, D_SCORE, D_INNING, D_COMMENT, D_RTOP, D_RMID, D_OUTS, null)
 
     /** 저장된 설정을 읽어 적용 (없으면 기본값) */
     fun load(c: Context) {
@@ -191,7 +194,7 @@ object Regions {
             apply(
                 arr(o, "batter", D_BATTER), arr(o, "pb", D_PB), arr(o, "score", D_SCORE),
                 arr(o, "inning", D_INNING), arr(o, "comment", D_COMMENT),
-                arr(o, "rtop", D_RTOP), arr(o, "rmid", D_RMID), pbBase
+                arr(o, "rtop", D_RTOP), arr(o, "rmid", D_RMID), arr(o, "outs", D_OUTS), pbBase
             )
         } catch (e: Exception) {
             applyDefaults()
@@ -205,7 +208,7 @@ object Regions {
     }
 
     /**
-     * boxes: [타자, PLAY BALL, 스코어보드, 이닝, 해설, 결과 배너(위), 결과 배너(가운데)] (화면 대비 비율)
+     * boxes: [타자, PLAY BALL, 스코어보드, 이닝, 해설, 결과 배너(위), 결과 배너(가운데), 아웃 카운트] (화면 대비 비율)
      * pbBase: 이번 화면에서 PLAY BALL 버튼이 보였을 때의 보라색 비율. 버튼이 안 보이는 화면이면 null → 이전 값 유지
      */
     fun save(c: Context, w: Int, h: Int, boxes: List<FloatArray>, pbBase: Float?) {
@@ -214,7 +217,7 @@ object Regions {
         val o = JSONObject().put("w", w).put("h", h)
             .put("batter", ja(boxes[0])).put("pb", ja(boxes[1])).put("score", ja(boxes[2]))
             .put("inning", ja(boxes[3])).put("comment", ja(boxes[4]))
-            .put("rtop", ja(boxes[5])).put("rmid", ja(boxes[6]))
+            .put("rtop", ja(boxes[5])).put("rmid", ja(boxes[6])).put("outs", ja(boxes[7]))
         if (base != null) o.put("pbBase", base.toDouble())
         prefs(c).edit().putString("calib", o.toString())
             .putInt("calibVer", prefs(c).getInt("calibVer", 0) + 1).apply()
@@ -243,12 +246,12 @@ object Regions {
                     return listOf(
                         arr(o, "batter", D_BATTER), arr(o, "pb", D_PB), arr(o, "score", D_SCORE),
                         arr(o, "inning", D_INNING), arr(o, "comment", D_COMMENT),
-                        arr(o, "rtop", D_RTOP), arr(o, "rmid", D_RMID)
+                        arr(o, "rtop", D_RTOP), arr(o, "rmid", D_RMID), arr(o, "outs", D_OUTS)
                     )
                 }
             } catch (e: Exception) {}
         }
-        return listOf(D_BATTER, D_PB, D_SCORE, D_INNING, D_COMMENT, D_RTOP, D_RMID)
+        return listOf(D_BATTER, D_PB, D_SCORE, D_INNING, D_COMMENT, D_RTOP, D_RMID, D_OUTS)
     }
 }
 

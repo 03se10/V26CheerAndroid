@@ -33,9 +33,8 @@ class CheerService : Service() {
         const val ACTION_STOP = "stop"
         const val ACTION_SHOT = "shot"   // 영역 지정용 화면 저장
         const val ACTION_NEXT = "next"   // 다음 타자로 수동 넘기기
-        const val ORDER_DELAY = 2500L    // 아웃 후 다음 타자 등장곡을 시작하기까지 (공수교대 확인)
         const val CH = "cheer"
-        const val SCAN_MS = 500L
+        const val SCAN_MS = 100L          // 화면 확인 간격 (빠른 감지)
         const val INNING_MS = 1200L
         var running = false
     }
@@ -80,6 +79,25 @@ class CheerService : Service() {
     private var offCandCount = 0
     private var mineBusy = false
     private var walkRunnable: Runnable? = null
+    private var resultVisibleAt = 0L
+    private var lastBannerOcrAt = 0L
+    private var bannerInflight = 0
+    private var prevPbNow = false
+    private var prevOffRow = 0             // 공격 줄이 바뀌기 전의 줄
+
+    // 아웃 카운트(스코어보드 숫자) 보조 감지
+    private var outsLast = -1              // 마지막으로 확인한 아웃 수 (-1 = 모름)
+    private var outsCand = -1
+    private var outsCandCount = 0
+    private var outsBusy = false
+    private var lastOutsAt = 0L
+    private var lastOutsRead = 0L
+    private var outsSig: IntArray? = null
+
+    // 화면 프레임 (매번 새로 만들지 않고 재사용)
+    private var frameBmp: Bitmap? = null
+    private var frameW = 0
+    private var frameH = 0
     @Volatile private var shotAt = 0L          // 이 시각이 되면 화면을 저장
     private var regionsVer = -1
     private var wantComment = 0       // 해설 바("1회 말")를 읽어볼 남은 횟수
@@ -174,37 +192,40 @@ class CheerService : Service() {
 
     private fun scan() {
         ensureDisplay()
-        if (busy) return
         val img = reader?.acquireLatestImage() ?: return
-        val frame: Bitmap
         try {
             val plane = img.planes[0]
             val pad = (plane.rowStride - plane.pixelStride * img.width) / plane.pixelStride
-            val raw = Bitmap.createBitmap(img.width + pad, img.height, Bitmap.Config.ARGB_8888)
-            raw.copyPixelsFromBuffer(plane.buffer)
-            frame = if (pad > 0) {
-                Bitmap.createBitmap(raw, 0, 0, img.width, img.height).also { raw.recycle() }
-            } else raw
+            val bw = img.width + pad
+            val target = frameBmp.let { cur ->
+                if (cur == null || cur.width != bw || cur.height != img.height) {
+                    cur?.recycle()
+                    Bitmap.createBitmap(bw, img.height, Bitmap.Config.ARGB_8888).also { frameBmp = it }
+                } else cur
+            }
+            frameW = img.width
+            frameH = img.height
+            target.copyPixelsFromBuffer(plane.buffer)
         } finally { img.close() }
 
-        try {
-            val ver = Store.int(this, "calibVer", 0)
-            if (ver != regionsVer) { Regions.load(this); regionsVer = ver }
-            if (shotAt != 0L && SystemClock.elapsedRealtime() >= shotAt) { shotAt = 0L; saveShot(frame) }
-            process(frame)
-        } finally { frame.recycle() }
+        val frame = frameBmp ?: return
+        val ver = Store.int(this, "calibVer", 0)
+        if (ver != regionsVer) { Regions.load(this); regionsVer = ver }
+        if (shotAt != 0L && SystemClock.elapsedRealtime() >= shotAt) { shotAt = 0L; saveShot(frame) }
+        process(frame)
     }
 
     /** 영역 지정용으로 지금 게임 화면을 저장 */
     private fun saveShot(f: Bitmap) {
         try {
-            java.io.File(filesDir, "calib.png").outputStream().use { f.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            val out = if (f.width != frameW || f.height != frameH) Bitmap.createBitmap(f, 0, 0, frameW, frameH) else f
+            java.io.File(filesDir, "calib.png").outputStream().use { out.compress(Bitmap.CompressFormat.PNG, 100, it) }
             runCatching {
                 val tg = ToneGenerator(AudioManager.STREAM_MUSIC, 80)
                 tg.startTone(ToneGenerator.TONE_PROP_BEEP, 200)
                 handler.postDelayed({ tg.release() }, 600)
             }
-            dbgMsg = "📸 화면 저장됨 (${f.width}×${f.height}) – 앱에서 영역을 지정하세요"
+            dbgMsg = "📸 화면 저장됨 (${frameW}×${frameH}) – 앱에서 영역을 지정하세요"
         } catch (e: Exception) {
             dbgMsg = "화면 저장 실패"
         }
@@ -212,38 +233,38 @@ class CheerService : Service() {
     }
 
     private fun process(f: Bitmap) {
-        val pbNow = purpleFraction(f) >= Regions.pbThreshold
+        val rawPb = purpleFraction(f) >= Regions.pbThreshold
         val off = offenseRow(f)  // 0=없음, 1=위, 2=아래
         dbgOff = when (off) { 1 -> "위"; 2 -> "아래"; else -> "-" }
 
-        // PLAY BALL 보임/사라짐 (깜빡임 방지: 2회 연속 같은 값일 때 확정)
-        if (pbNow == pbStable) flipCount = 0
-        else if (++flipCount >= 2) { pbStable = pbNow; flipCount = 0; onPlayBallChanged(pbNow) }
+        // 1) 아웃 배너: 가장 빨리 사라지므로 맨 앞에서, 다른 인식이 진행 중이어도 건너뛰지 않고 확인
+        maybeSampleResult(f)
 
-        // PLAY BALL이 보이는 동안 타자 인식 (구간당 1회 성공할 때까지)
-        if (pbStable && !identified) {
-            val myTeam = Store.str(this, "team").trim()
-            val teamBmp = if (off != 0 && myTeam.isNotEmpty())
-                binarize(crop(f, if (off == 1) Regions.TEAM_TOP else Regions.TEAM_BOT), 5) else null
-            // 카드 종류(일반/골든글러브 등)마다 이름 위치가 달라서, 카드 아래 띠 전체 → 이름 줄 → 해설 바 순서로 시도
+        // 2) PLAY BALL: 처음 보이는 순간(디바운스 기다리지 않고) 바로 타자 인식을 시작
+        if (rawPb && !prevPbNow) { identified = false; idFails = 0; wantComment = 3 }
+        prevPbNow = rawPb
+        if (rawPb == pbStable) flipCount = 0
+        else if (++flipCount >= 2) { pbStable = rawPb; flipCount = 0; onPlayBallChanged(rawPb) }
+
+        if (rawPb && !identified && !busy) {
+            // 카드 종류(일반/골든글러브 등)마다 이름 위치가 달라서 후보 여러 개를 동시에 읽고, 먼저 맞는 것으로 확정
             val cands = listOf(
-                binarize(crop(f, Regions.BATTER), 3),
+                binarize(crop(f, Regions.BATTER), 2),
                 binarize(crop(f, Regions.NAME_LINE), 3),
-                upscale(crop(f, Regions.BATTER), 3),
-                binarize(crop(f, Regions.COMMENT), 3),
-                upscale(crop(f, Regions.COMMENT), 2)
+                upscale(crop(f, Regions.BATTER), 2),
+                binarize(crop(f, Regions.COMMENT), 2)
             )
             busy = true
-            identify(myTeam, teamBmp, cands)
+            identify(off, cands)
         } else refresh()
 
-        // 이닝 인식 (팀 응원가용)
-        maybeSampleInning(f, off)
+        // 3) 아웃 카운트 숫자 (배너를 놓쳤을 때를 대비한 보조 감지)
+        maybeSampleOuts(f)
 
-        // 타순: 공격팀 변화 / 내 팀 확인 / 아웃 배너 인식
+        // 4) 이닝(팀 응원가용) / 공격팀 변화 / 내 팀 확인
+        maybeSampleInning(f, off)
         trackOffense(off)
         updateMine(f, off)
-        maybeSampleResult(f)
     }
 
     // ───────────────────────── PLAY BALL / 선수 응원가 ─────────────────────────
@@ -252,8 +273,6 @@ class CheerService : Service() {
 
     private fun onPlayBallChanged(visible: Boolean) {
         if (visible) {
-            identified = false; idFails = 0
-            wantComment = 3
             dbgMsg = "PLAY BALL 감지"
         } else {
             // PLAY BALL 사라짐 → 응원가
@@ -274,28 +293,32 @@ class CheerService : Service() {
         refresh()
     }
 
-    private fun identify(myTeam: String, team: Bitmap?, cands: List<Bitmap>) {
-        fun batterStep(teamOk: Boolean) {
-            if (!teamOk) { finishId(null, "", false); return }
-            tryNext(cands, 0, "")
-        }
-        if (team == null) { batterStep(true); return }
-        ocr(team) { tt ->
-            val t = Matcher.norm(tt)
-            // 팀 이름을 못 읽으면(빈 값) 막지 않고 진행, 읽었는데 내 팀이 아니면 상대 공격으로 판단
-            val ok = t.isEmpty() || t.contains(Matcher.norm(myTeam))
-            dbgOff += "(${tt.trim().take(6)})"
-            batterStep(ok)
-        }
+    private fun identify(off: Int, cands: List<Bitmap>) {
+        // 내 팀 확인은 미리 읽어 둔 값(rowMine)을 사용 → OCR을 기다리지 않음
+        val my = Store.str(this, "team").trim()
+        val mine = if (my.isEmpty() || off == 0) true else (rowMine[off] ?: true)
+        if (!mine) { finishId(null, "", false); return }
+        runCandidates(cands)
     }
 
-    /** 후보 이미지를 차례로 읽어 등록된 선수 이름이 나오면 거기서 멈춤 */
-    private fun tryNext(cands: List<Bitmap>, i: Int, acc: String) {
-        if (i >= cands.size) { finishId(null, acc, true); return }
-        ocr(cands[i]) { t ->
-            val p = Matcher.find(t, Store.players(this))
-            if (p != null) finishId(p, t, true)
-            else tryNext(cands, i + 1, if (acc.isEmpty()) t else "$acc / $t")
+    /** 후보 이미지를 동시에 읽어서, 등록된 선수 이름이 먼저 나오는 쪽으로 확정 */
+    private fun runCandidates(cands: List<Bitmap>) {
+        val players = Store.players(this)
+        var left = cands.size
+        var done = false
+        var acc = ""
+        for (c in cands) {
+            ocr(c) { t ->
+                left--
+                if (!done) {
+                    val p = Matcher.find(t, players)
+                    if (p != null) { done = true; finishId(p, t, true) }
+                    else {
+                        if (t.isNotBlank()) acc = if (acc.isEmpty()) t else "$acc / $t"
+                        if (left == 0) { done = true; finishId(null, acc, true) }
+                    }
+                }
+            }
         }
     }
 
@@ -391,12 +414,14 @@ class CheerService : Service() {
         if (off == offCand) offCandCount++ else { offCand = off; offCandCount = 1 }
         if (offCandCount >= 2) {
             val prev = lastOffRow
+            prevOffRow = prev
             lastOffRow = off; offCand = 0; offCandCount = 0
             if (prev != 0) onOffenseChanged(off)
         }
     }
 
     private fun onOffenseChanged(row: Int) {
+        outsLast = -1; outsSig = null       // 공수교대: 아웃 카운트는 새로 읽기
         if (!orderOn()) {
             // 공수교대: 이전 타자의 (반복 중일 수 있는) 응원가는 서서히 정리
             stopPlayer(transitionFade()); current = null; phase = Phase.IDLE
@@ -415,7 +440,7 @@ class CheerService : Service() {
 
     /** 공격 줄의 팀 이름으로 어느 줄이 내 팀인지 파악 (한 줄을 알면 다른 줄은 반대) */
     private fun updateMine(f: Bitmap, off: Int) {
-        if (!orderOn() || off == 0 || mineBusy) return
+        if (off == 0 || mineBusy) return
         val my = Store.str(this, "team").trim()
         if (my.isEmpty()) return
         val now = SystemClock.elapsedRealtime()
@@ -435,39 +460,40 @@ class CheerService : Service() {
         }
     }
 
-    /** 결과 배너(OUT / STRIKE OUT)는 어두운 빨강 바탕이라 색으로 먼저 찾고, 글자를 읽어 확인 */
+    /**
+     * 결과 배너(OUT / STRIKE OUT)는 어두운 빨강 바탕이라 색으로 먼저 찾고(매 프레임, 가벼움),
+     * 보이는 동안 0.2초마다 글자를 읽어 확인한다.
+     */
     private fun maybeSampleResult(f: Bitmap) {
-        if (!orderOn() || resultBusy) return
+        if (!orderOn()) return
         val now = SystemClock.elapsedRealtime()
-        if (now < lastResultAt) return
-        lastResultAt = now + 350L
+        if (resultVisible && now - resultVisibleAt > 3000L) resultVisible = false
         val box = when {
-            redFraction(f, Regions.RESULT_TOP) >= 0.2f -> Regions.RESULT_TOP
-            redFraction(f, Regions.RESULT_MID) >= 0.2f -> Regions.RESULT_MID
+            redFraction(f, Regions.RESULT_TOP) >= 0.10f -> Regions.RESULT_TOP
+            redFraction(f, Regions.RESULT_MID) >= 0.10f -> Regions.RESULT_MID
             else -> null
         }
         if (box == null) {
-            if (++resultMiss >= 4) resultVisible = false   // 배너가 사라짐
+            if (++resultMiss >= 3) resultVisible = false   // 배너가 사라짐
             return
         }
         resultMiss = 0
         if (resultVisible) return                          // 이미 처리한 배너
-        resultBusy = true
-        ocr(binarize(crop(f, box), 3)) { t -> onResultText(t) }
+        if (now - lastBannerOcrAt < 200L || bannerInflight >= 2) return
+        lastBannerOcrAt = now
+        bannerInflight++
+        ocr(binarize(crop(f, box), 1)) { t -> bannerInflight--; onResultText(t) }
     }
 
     private fun onResultText(t: String) {
-        resultBusy = false
-        if (isOutText(t)) {
-            resultVisible = true
-            val my = Store.str(this, "team").trim()
-            // 배너가 스코어보드를 가리므로 마지막으로 확인한 공격 줄 기준
-            val mine = if (my.isEmpty()) true else (rowMine[lastOffRow] ?: true)
-            if (mine) onOutRecognized()
-            else { dbgMsg = "상대팀 아웃 – 무시"; refresh() }
-        } else {
-            lastResultAt = SystemClock.elapsedRealtime() + 1200L   // 다른 빨간 배너면 잠시 쉼
-        }
+        if (resultVisible || !isOutText(t)) return
+        resultVisible = true
+        resultVisibleAt = SystemClock.elapsedRealtime()
+        val my = Store.str(this, "team").trim()
+        // 배너가 스코어보드를 가리므로 마지막으로 확인한 공격 줄 기준
+        val mine = if (my.isEmpty()) true else (rowMine[lastOffRow] ?: true)
+        if (mine) onOutRecognized("배너", outsLast)
+        else { dbgMsg = "상대팀 아웃 – 무시"; refresh() }
     }
 
     private fun isOutText(t: String): Boolean {
@@ -476,9 +502,13 @@ class CheerService : Service() {
             u.contains("STRIKEOUT") || u.contains("삼진") || u.contains("아웃")
     }
 
-    private fun onOutRecognized() {
+    /**
+     * 아웃 처리: 타순 포인터를 한 칸 넘기고 다음 타자 등장곡을 시작.
+     * outsBefore: 이 아웃이 나기 전의 아웃 수(모르면 -1). 2였다면 3아웃(공수교대)이라 지금은 시작하지 않는다.
+     */
+    private fun onOutRecognized(source: String, outsBefore: Int) {
         val now = SystemClock.elapsedRealtime()
-        if (now - lastAdvanceAt < 4000L) return
+        if (now - lastAdvanceAt < 5000L) return      // 같은 아웃을 배너/카운트로 두 번 세지 않음
         lastAdvanceAt = now
         val order = Store.order(this)
         val idx = (Store.int(this, "orderIdx", 0) + 1) % order.size
@@ -487,15 +517,91 @@ class CheerService : Service() {
         cancelWalk()
         stopPlayer(transitionFade())      // 아웃된 타자의 응원가는 서서히 정리
         current = null; phase = Phase.IDLE
-        dbgMsg = "아웃! 다음 타자: ${idx + 1}번"
+        if (outsBefore in 0..2) outsLast = if (outsBefore == 2) 3 else outsBefore + 1   // 다음 카운트 예측
+        val third = outsBefore == 2
+        dbgMsg = "아웃($source)! 다음 타자: ${idx + 1}번" + if (third) " (3아웃)" else ""
         refresh()
+        if (third) return                 // 공수교대: 우리 공격이 다시 시작될 때 재생
+        // 아웃 수를 알면 거의 바로, 모르면 공수교대가 아닌지 잠깐 확인
+        val delay = if (outsBefore >= 0) 300L else 1200L
         val r = Runnable {
             walkRunnable = null
-            // 3아웃으로 공수교대가 됐다면 시작하지 않음 (우리 공격이 다시 시작될 때 재생)
             if (lastOffRow == startRow) startWalk(pointerPlayer(), "아웃 후 ${idx + 1}번")
         }
         walkRunnable = r
-        handler.postDelayed(r, ORDER_DELAY)
+        handler.postDelayed(r, delay)
+    }
+
+    /** 스코어보드 아웃 숫자: 숫자 칸이 바뀌었을 때만(또는 4초마다) 읽는다 */
+    private fun maybeSampleOuts(f: Bitmap) {
+        if (!orderOn() || outsBusy) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastOutsAt < 150L) return
+        lastOutsAt = now
+        val sig = regionSig(f, Regions.OUTS)
+        val prev = outsSig
+        val changed = prev == null || sigDiff(prev, sig) > 150
+        if (!changed && outsLast >= 0 && now - lastOutsRead < 4000L) return
+        outsSig = sig
+        lastOutsRead = now
+        outsBusy = true
+        ocr(binarize(crop(f, Regions.OUTS), 4)) { t -> onOutsText(t) }
+    }
+
+    private fun onOutsText(t: String) {
+        outsBusy = false
+        val v = parseOuts(t)
+        if (v < 0 || v > 3) return
+        if (v == outsCand) outsCandCount++ else { outsCand = v; outsCandCount = 1 }
+        if (outsLast < 0) { outsLast = v; refresh(); return }      // 처음/공수교대 직후: 한 번 읽으면 기준으로 삼음
+        if (v == outsLast) return
+        val increment = v == outsLast + 1 || (outsLast == 2 && (v == 0 || v == 3))
+        // 증가로 보이면 1번만 읽어도 인정, 그 외(감소 등 오인식 가능)는 2번 연속 읽혀야 인정
+        if (increment || outsCandCount >= 2) {
+            val old = outsLast
+            outsLast = v
+            if (increment) onOutsIncreased(old)
+        }
+        refresh()
+    }
+
+    private fun onOutsIncreased(old: Int) {
+        val my = Store.str(this, "team").trim()
+        // 3아웃 직후라 공격 줄이 이미 바뀌었을 수 있어, 그 경우 바뀌기 전 줄 기준
+        val row = if (old == 2 && prevOffRow != 0 && lastOffRow != prevOffRow) prevOffRow else lastOffRow
+        val mine = if (my.isEmpty()) true else (rowMine[row] ?: true)
+        if (!mine) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastAdvanceAt < 5000L) { dbgMsg = "아웃 카운트 ${outsLast} (배너로 이미 처리)"; refresh(); return }
+        onOutRecognized("아웃 카운트", old)
+    }
+
+    private fun parseOuts(t: String): Int {
+        for (c in t) if (c in '0'..'9') return c - '0'
+        for (c in t) if (c == 'l' || c == 'I' || c == '|' || c == '!' || c == 'i') return 1
+        for (c in t) if (c == 'O' || c == 'o' || c == 'D' || c == 'Q') return 0
+        return -1
+    }
+
+    /** 영역을 6x4 격자로 나눈 밝기 값 (숫자가 바뀌었는지 가볍게 비교하기 위함) */
+    private fun regionSig(b: Bitmap, r: FloatArray): IntArray {
+        val q = rect(b, r)
+        val sig = IntArray(24)
+        for (j in 0 until 4) {
+            for (i in 0 until 6) {
+                val x = (q[0] + q[2] * (2 * i + 1) / 12).coerceIn(0, frameW - 1)
+                val y = (q[1] + q[3] * (2 * j + 1) / 8).coerceIn(0, frameH - 1)
+                val c = b.getPixel(x, y)
+                sig[j * 6 + i] = (Color.red(c) + Color.green(c) + Color.blue(c)) / 3
+            }
+        }
+        return sig
+    }
+
+    private fun sigDiff(a: IntArray, b: IntArray): Int {
+        var d = 0
+        for (i in a.indices) d += Math.abs(a[i] - b[i])
+        return d
     }
 
     private fun redFraction(b: Bitmap, r: FloatArray): Float {
@@ -692,10 +798,12 @@ class CheerService : Service() {
     // ───────────────────────── 이미지 처리 ─────────────────────────
 
     private fun rect(b: Bitmap, r: FloatArray): IntArray {
-        val x = (b.width * r[0]).toInt().coerceIn(0, b.width - 2)
-        val y = (b.height * r[1]).toInt().coerceIn(0, b.height - 2)
-        val w = (b.width * r[2]).toInt().coerceIn(2, b.width - x)
-        val h = (b.height * r[3]).toInt().coerceIn(2, b.height - y)
+        val fw = if (frameW > 0) frameW else b.width
+        val fh = if (frameH > 0) frameH else b.height
+        val x = (fw * r[0]).toInt().coerceIn(0, fw - 2)
+        val y = (fh * r[1]).toInt().coerceIn(0, fh - 2)
+        val w = (fw * r[2]).toInt().coerceIn(2, fw - x)
+        val h = (fh * r[3]).toInt().coerceIn(2, fh - y)
         return intArrayOf(x, y, w, h)
     }
 
@@ -812,7 +920,7 @@ class CheerService : Service() {
     // ───────────────────────── 알림 ─────────────────────────
 
     private fun refresh() {
-        val msg = "PB ${if (pbStable) "●" else "○"} | 이닝:$dbgInning | 공격:$dbgOff | 타자:$dbgBatter | $dbgMsg"
+        val msg = "PB ${if (pbStable) "●" else "○"} | 이닝:$dbgInning | 아웃:${if (outsLast < 0) "-" else outsLast.toString()} | 공격:$dbgOff | 타자:$dbgBatter | $dbgMsg"
         Live.text = msg
         if (msg == lastShown) return
         lastShown = msg
