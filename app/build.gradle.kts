@@ -10,8 +10,19 @@ android {
         applicationId = "com.example.v26cheer"
         minSdk = 30
         targetSdk = 34
-        versionCode = 1
+        // 빌드할 때마다 숫자가 커지게 (GitHub 실행 번호). 업데이트 설치에 필요해요.
+        versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
         versionName = "1.0"
+    }
+    // 서명 키를 고정: 매번 같은 키로 서명해야 기존 앱 위에 업데이트로 설치되고 설정이 유지돼요.
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storeType = "pkcs12"
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
